@@ -1,12 +1,13 @@
 import asyncio
 import json
 import sqlite3
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from functools import cached_property
 from pathlib import Path
+from uuid import uuid4
 
-from sqlalchemy import event
+from sqlalchemy import URL, Engine, create_engine, event, inspect, make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import (
@@ -15,14 +16,16 @@ from sqlalchemy.ext.asyncio import (
     AsyncSession,
     create_async_engine,
 )
+from sqlalchemy.pool import NullPool
 from sqlmodel import SQLModel, text
 
 from astrbot.core.db.legacy import BaseDatabase
 from astrbot.core.db.migration.migra_conversation_events import migrate_conversations
-from astrbot.core.db.models import Preference
+from astrbot.core.db.models import PlatformStat, Preference
 from astrbot.core.db.repositories.cron_jobs import (
     CRON_FIELD_NOT_SET as CRON_FIELD_NOT_SET,
 )
+from astrbot.core.db.repositories.statistics import LegacyStatistics
 from astrbot.core.utils.astrbot_path import get_astrbot_db_path
 
 SQLITE_WRITE_TIMEOUT = 30.0
@@ -43,8 +46,11 @@ class SQLiteDatabase(BaseDatabase):
         """Resolve the default path once for both synchronous and async access."""
         return self._db_path if self._db_path is not None else get_astrbot_db_path()
 
-    @property
+    @cached_property
     def DATABASE_URL(self) -> str:
+        if self.db_path == ":memory:":
+            # Share only this instance's in-memory database with its sync reader.
+            return f"sqlite+aiosqlite:///file:{uuid4().hex}?mode=memory&cache=shared&uri=true"
         return f"sqlite+aiosqlite:///{self.db_path}"
 
     def _create_engine(self) -> AsyncEngine:
@@ -291,6 +297,36 @@ class SQLiteDatabase(BaseDatabase):
                 "AND (LOWER(workspace_type) = 'custom' OR workspace_path IS NOT NULL)"
             )
         )
+
+    @cached_property
+    def _stats_engine(self) -> Engine:
+        # A synchronous caller may itself own the event loop running a migration.
+        # Never wait for that loop's pool, initialization lock or SQLite writer.
+        if self.db_path == ":memory:":
+            url = make_url(self.DATABASE_URL).set(drivername="sqlite")
+        else:
+            url = URL.create(
+                "sqlite",
+                database=Path(self.db_path).absolute().as_uri(),
+                query={"mode": "ro", "uri": "true"},
+            )
+        return create_engine(url, poolclass=NullPool, connect_args={"timeout": 0})
+
+    @contextmanager
+    def _sync_statistics(self) -> Iterator[LegacyStatistics | None]:
+        """Read existing counters without starting or waiting for schema migration."""
+        if not self.inited and (
+            self.db_path == ":memory:" or not Path(self.db_path).exists()
+        ):
+            yield None
+            return
+        with self._stats_engine.connect() as connection:
+            if not self.inited and not inspect(connection).has_table(
+                PlatformStat.table_name
+            ):
+                yield None
+            else:
+                yield LegacyStatistics(connection)
 
     def get_preference_sync(
         self,

@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
-from sqlalchemy import delete, insert, literal, select
+from sqlalchemy import Connection, delete, insert, literal, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, desc, func
@@ -14,6 +14,8 @@ from astrbot.core.db.models import (
 from astrbot.core.db.models import (
     Stats as DeprecatedStats,
 )
+
+_TOTAL_MESSAGES = select(func.coalesce(func.sum(col(PlatformStat.count)), 0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,49 +268,55 @@ class StatisticsRepository:
         await self._session.flush()
         return record
 
-    async def base_stats(self, offset_sec: int = 86400) -> DeprecatedStats:
-        """Get base statistics within the specified offset in seconds."""
-        now = datetime.now()
-        start_time = now - timedelta(seconds=offset_sec)
-        result = await self._session.execute(
-            select(PlatformStat).where(col(PlatformStat.timestamp) >= start_time),
-        )
-        deprecated_stats = DeprecatedStats()
-        for data in result.scalars():
-            deprecated_stats.platform.append(
-                DeprecatedPlatformStat(
-                    name=data.platform_id,
-                    count=data.count,
-                    timestamp=int(data.timestamp.timestamp()),
-                ),
-            )
-        return deprecated_stats
-
     async def total_message_count(self) -> int:
         """Get the total message count from platform statistics."""
-        result = await self._session.execute(
-            select(func.sum(col(PlatformStat.count))).select_from(PlatformStat),
-        )
-        total_count = result.scalar_one_or_none()
-        return total_count if total_count is not None else 0
+        return (await self._session.execute(_TOTAL_MESSAGES)).scalar_one()
 
-    async def grouped_base_stats(self, offset_sec: int = 86400) -> DeprecatedStats:
+
+@dataclass(slots=True)
+class LegacyStatistics:
+    """Read deprecated plugin counters without crossing into the async pool."""
+
+    _connection: Connection
+
+    def total_message_count(self) -> int:
+        """Get the lifetime message total."""
+        return self._connection.execute(_TOTAL_MESSAGES).scalar_one()
+
+    def base_stats(self, offset_sec: int) -> DeprecatedStats:
+        """Get individual platform counters within the lookback window."""
+        start_time = datetime.now() - timedelta(seconds=offset_sec)
+        rows = self._connection.execute(
+            select(
+                col(PlatformStat.platform_id),
+                col(PlatformStat.count),
+                col(PlatformStat.timestamp),
+            ).where(col(PlatformStat.timestamp) >= start_time)
+        )
+        return DeprecatedStats(
+            platform=[
+                DeprecatedPlatformStat(
+                    name=platform_id, count=count, timestamp=int(timestamp.timestamp())
+                )
+                for platform_id, count, timestamp in rows
+            ]
+        )
+
+    def grouped_base_stats(self, offset_sec: int) -> DeprecatedStats:
         """Return historical message counts grouped by platform ID."""
-        now = datetime.now()
-        start_time = now - timedelta(seconds=offset_sec)
-        result = await self._session.execute(
+        start_time = datetime.now() - timedelta(seconds=offset_sec)
+        rows = self._connection.execute(
             select(col(PlatformStat.platform_id), func.sum(col(PlatformStat.count)))
             .where(col(PlatformStat.timestamp) >= start_time)
             .group_by(col(PlatformStat.platform_id)),
         )
-        grouped_stats = result.all()
-        deprecated_stats = DeprecatedStats()
-        for platform_id, count in grouped_stats:
-            deprecated_stats.platform.append(
+        return DeprecatedStats(
+            platform=[
                 DeprecatedPlatformStat(
                     name=platform_id,
                     count=count,
                     timestamp=int(start_time.timestamp()),
-                ),
-            )
-        return deprecated_stats
+                )
+                for platform_id, count in rows
+            ]
+        )

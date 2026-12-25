@@ -1,10 +1,8 @@
 """Compatibility for callers of the original flat database API."""
 
-import asyncio
-from collections.abc import Coroutine
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from datetime import datetime
-from typing import Any, Unpack
+from typing import Unpack
 
 from deprecated import deprecated
 
@@ -35,6 +33,7 @@ from .models import (
 from .repositories.conversations import ConversationFilters, SessionConversation
 from .repositories.cron_jobs import CRON_FIELD_NOT_SET, CronFieldNotSet
 from .repositories.platform_sessions import SessionWithProject
+from .repositories.statistics import LegacyStatistics
 
 
 class BaseDatabase(SQLAlchemyDatabase):
@@ -44,39 +43,31 @@ class BaseDatabase(SQLAlchemyDatabase):
     of work. Each legacy call opens its own scope as before.
     """
 
-    def _run_sync[TResult](self, op: Coroutine[Any, Any, TResult]) -> TResult:
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            return executor.submit(asyncio.run, op).result()
+    def _sync_statistics(self) -> AbstractContextManager[LegacyStatistics | None]:
+        """Open an independent synchronous reader for deprecated plugin calls."""
+        raise NotImplementedError(
+            "This backend does not support synchronous statistics"
+        )
 
     @deprecated(version="4.0.0", reason="Use get_platform_stats instead")
     def get_base_stats(self, offset_sec: int = 86400) -> Stats:
-        """Get base statistics within the specified offset in seconds."""
-
-        async def read() -> Stats:
-            async with self.read() as uow:
-                return await uow.statistics.base_stats(offset_sec)
-
-        return self._run_sync(read())
+        """Read recent platform counters, or an empty result before schema creation."""
+        with self._sync_statistics() as stats:
+            return stats.base_stats(offset_sec) if stats is not None else Stats()
 
     @deprecated(version="4.0.0", reason="Use get_platform_stats instead")
     def get_total_message_count(self) -> int:
-        """Get the total message count from platform statistics."""
-
-        async def read() -> int:
-            async with self.read() as uow:
-                return await uow.statistics.total_message_count()
-
-        return self._run_sync(read())
+        """Read the lifetime message total, or zero before schema creation."""
+        with self._sync_statistics() as stats:
+            return stats.total_message_count() if stats is not None else 0
 
     @deprecated(version="4.0.0", reason="Use get_platform_stats instead")
     def get_grouped_base_stats(self, offset_sec: int = 86400) -> Stats:
-        """Return message totals per platform in the legacy statistics format."""
-
-        async def read() -> Stats:
-            async with self.read() as uow:
-                return await uow.statistics.grouped_base_stats(offset_sec)
-
-        return self._run_sync(read())
+        """Read per-platform totals, or an empty result before schema creation."""
+        with self._sync_statistics() as stats:
+            return (
+                stats.grouped_base_stats(offset_sec) if stats is not None else Stats()
+            )
 
     async def insert_platform_stats(
         self,
